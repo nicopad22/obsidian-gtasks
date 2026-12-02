@@ -41,6 +41,15 @@ export interface CreateTaskInput {
 	notes?: string;
 }
 
+export interface UpdateTaskInput {
+	title: string;
+	due?: string | null;
+	status?: "needsAction" | "completed";
+}
+
+/** Thrown when the Google Tasks API answers 404 (task or list no longer exists). */
+export class GoogleTasksNotFoundError extends Error {}
+
 export class GoogleTasksApiClient {
 	/** Cache mapping normalized category title -> TaskList ID */
 	private listCache = new Map<string, string>();
@@ -83,6 +92,64 @@ export class GoogleTasksApiClient {
 			}
 			throw err;
 		}
+	}
+
+	/**
+	 * Updates an existing Google Task (title, due date, or completion status) by ID.
+	 *
+	 * If `previousCategory` differs from `task.category`, the task is first moved to the
+	 * new category's TaskList (a PATCH against the wrong list would 404).
+	 * Returns the updated task; its `id` may differ from `taskId` after a cross-list move.
+	 */
+	public async updateParsedTask(
+		taskId: string,
+		task: ParsedTask,
+		previousCategory: string = task.category
+	): Promise<GoogleTask> {
+		const destListId = await this.getOrCreateTaskList(task.category);
+		let currentId = taskId;
+
+		if (this.normalizeCategoryKey(previousCategory) !== this.normalizeCategoryKey(task.category)) {
+			const sourceListId = await this.getOrCreateTaskList(previousCategory);
+			if (sourceListId !== destListId) {
+				const moved = await this.moveTask(sourceListId, taskId, destListId);
+				currentId = moved.id || taskId;
+			}
+		}
+
+		return await this.updateTask(destListId, currentId, {
+			title: task.title,
+			due: task.due ?? null,
+			status: task.completed ? "completed" : "needsAction",
+		});
+	}
+
+	/**
+	 * Fetches a single task from the TaskList of the given category.
+	 */
+	public async getTaskInCategory(category: string, taskId: string): Promise<GoogleTask> {
+		const listId = await this.getOrCreateTaskList(category);
+		const response = await this.authorizedRequest({
+			url: `${GOOGLE_TASKS_API_BASE}/lists/${encodeURIComponent(listId)}/tasks/${encodeURIComponent(taskId)}`,
+			method: "GET",
+		});
+		return response.json as GoogleTask;
+	}
+
+	/**
+	 * Moves a task to a different TaskList.
+	 */
+	public async moveTask(
+		sourceListId: string,
+		taskId: string,
+		destinationListId: string
+	): Promise<GoogleTask> {
+		const params = new URLSearchParams({ destinationTasklist: destinationListId });
+		const response = await this.authorizedRequest({
+			url: `${GOOGLE_TASKS_API_BASE}/lists/${encodeURIComponent(sourceListId)}/tasks/${encodeURIComponent(taskId)}/move?${params.toString()}`,
+			method: "POST",
+		});
+		return response.json as GoogleTask;
 	}
 
 	/**
@@ -194,6 +261,37 @@ export class GoogleTasksApiClient {
 		return response.json as GoogleTask;
 	}
 
+	/**
+	 * Updates an existing task in the specified `TaskList` via PATCH.
+	 */
+	public async updateTask(
+		taskListId: string,
+		taskId: string,
+		input: UpdateTaskInput
+	): Promise<GoogleTask> {
+		const payload: Record<string, unknown> = {
+			id: taskId,
+			title: input.title,
+		};
+		if (input.due !== undefined) {
+			payload.due = input.due;
+		}
+		if (input.status) {
+			payload.status = input.status;
+			if (input.status === "needsAction") {
+				payload.completed = null;
+			}
+		}
+
+		const response = await this.authorizedRequest({
+			url: `${GOOGLE_TASKS_API_BASE}/lists/${encodeURIComponent(taskListId)}/tasks/${encodeURIComponent(taskId)}`,
+			method: "PATCH",
+			body: JSON.stringify(payload),
+		});
+
+		return response.json as GoogleTask;
+	}
+
 	private normalizeCategoryKey(title: string): string {
 		return title.trim().toLowerCase();
 	}
@@ -212,6 +310,12 @@ export class GoogleTasksApiClient {
 			},
 			throw: false,
 		});
+
+		if (response.status === 404) {
+			throw new GoogleTasksNotFoundError(
+				`Google Tasks API error (HTTP 404): ${response.text}`
+			);
+		}
 
 		if (response.status < 200 || response.status >= 300) {
 			throw new Error(

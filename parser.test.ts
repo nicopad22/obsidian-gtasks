@@ -4,6 +4,7 @@ import {
 	appendSyncFootprint,
 	extractSyncId,
 	hasSyncFootprint,
+	parseSyncedTaskLine,
 	parseTaskLine,
 	parseTasksFromContent,
 } from "./parser";
@@ -77,11 +78,34 @@ describe("parser", () => {
 		assert.equal(parseTaskLine("- [ ] #task #HOY", 0), null);
 	});
 
-	it("appends %%gtask:<TASK_ID>%% idempotently", () => {
+	it("appends %%gtask:<TASK_ID>%% idempotently and normalizes position", () => {
 		const raw = "- [ ] #task #HOY Clean garage #2026-11-15   ";
 		const synced = appendSyncFootprint(raw, "task_999");
 		assert.equal(synced, "- [ ] #task #HOY Clean garage #2026-11-15 %%gtask:task_999%%");
-		assert.equal(appendSyncFootprint(synced, "other_id"), synced);
+		assert.equal(appendSyncFootprint(synced, "task_999"), synced);
+
+		const dateAddedAfter = "- [ ] #task #HOY Clean garage %%gtask:task_999%% #2026-11-15";
+		assert.equal(
+			appendSyncFootprint(dateAddedAfter, "task_999"),
+			"- [ ] #task #HOY Clean garage #2026-11-15 %%gtask:task_999%%"
+		);
+	});
+
+	it("parses already-synced lines via parseSyncedTaskLine when edited later", () => {
+		const editedLine = "- [ ] #task #HOY Clean garage %%gtask:abc123xyz%% #2026-11-15";
+		const parsed = parseSyncedTaskLine(editedLine, 3);
+
+		assert.deepEqual(parsed, {
+			lineNumber: 3,
+			originalLine: editedLine,
+			title: "Clean garage",
+			category: "HOY",
+			due: "2026-11-15T00:00:00.000Z",
+			rawDate: "2026-11-15",
+			completed: false,
+			existingTaskId: "abc123xyz",
+			needsFootprintNormalization: true,
+		});
 	});
 
 	it("parses multiple tasks from document content", () => {
