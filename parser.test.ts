@@ -7,6 +7,7 @@ import {
 	parseSyncedTaskLine,
 	parseTaskLine,
 	parseTasksFromContent,
+	rewriteSyncedTaskLine,
 } from "./parser";
 
 describe("parser", () => {
@@ -125,5 +126,75 @@ describe("parser", () => {
 		assert.equal(tasks[1].title, "Prepare slides");
 		assert.equal(tasks[1].category, "HOY");
 		assert.equal(tasks[1].lineNumber, 4);
+	});
+
+	describe("rewriteSyncedTaskLine", () => {
+		const base = "- [ ] #task #HOY #2026-11-15 Clean garage %%gtask:abc%%";
+		const target = {
+			title: "Clean garage",
+			category: "HOY",
+			due: "2026-11-15T00:00:00.000Z",
+			completed: false,
+		};
+
+		it("only flips the checkbox when completion changes", () => {
+			assert.equal(
+				rewriteSyncedTaskLine("  " + base, { ...target, completed: true }),
+				"  - [x] #task #HOY #2026-11-15 Clean garage %%gtask:abc%%"
+			);
+			assert.equal(
+				rewriteSyncedTaskLine("- [X] #task Done thing %%gtask:abc%%", {
+					title: "Done thing",
+					category: "HOY",
+					completed: false,
+				}),
+				"- [ ] #task Done thing %%gtask:abc%%"
+			);
+		});
+
+		it("returns the line unchanged when nothing differs", () => {
+			assert.equal(rewriteSyncedTaskLine(base, target), base);
+		});
+
+		it("replaces, removes, and inserts the date tag in place", () => {
+			assert.equal(
+				rewriteSyncedTaskLine(base, { ...target, due: "2026-12-01T00:00:00.000Z" }),
+				"- [ ] #task #HOY #2026-12-01 Clean garage %%gtask:abc%%"
+			);
+			assert.equal(
+				rewriteSyncedTaskLine(base, { ...target, due: undefined }),
+				"- [ ] #task #HOY Clean garage %%gtask:abc%%"
+			);
+			assert.equal(
+				rewriteSyncedTaskLine("- [ ] #task #HOY Clean garage %%gtask:abc%%", target),
+				"- [ ] #task #HOY #2026-11-15 Clean garage %%gtask:abc%%"
+			);
+		});
+
+		it("rebuilds the body when the title or category changes", () => {
+			assert.equal(
+				rewriteSyncedTaskLine(base, { ...target, title: "Clean the whole garage", completed: true }),
+				"- [x] #task #HOY #2026-11-15 Clean the whole garage %%gtask:abc%%"
+			);
+		});
+
+		it("produces lines that parse back to the target", () => {
+			const rewritten = rewriteSyncedTaskLine(base, {
+				title: "New title",
+				category: "CCUC",
+				due: "2027-01-02T00:00:00.000Z",
+				completed: true,
+			})!;
+			const parsed = parseSyncedTaskLine(rewritten);
+			assert.equal(parsed?.title, "New title");
+			assert.equal(parsed?.category, "CCUC");
+			assert.equal(parsed?.due, "2027-01-02T00:00:00.000Z");
+			assert.equal(parsed?.completed, true);
+			assert.equal(parsed?.existingTaskId, "abc");
+		});
+
+		it("returns null for non-synced lines", () => {
+			assert.equal(rewriteSyncedTaskLine("- [ ] #task no footprint", target), null);
+		});
 	});
 });

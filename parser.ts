@@ -240,3 +240,70 @@ export function appendSyncFootprint(line: string, taskId: string): string {
 		.replace(/\s+$/, "");
 	return `${withoutExisting} ${formatSyncFootprint(taskId)}`;
 }
+
+export interface TaskLineTarget {
+	title: string;
+	category: string;
+	/** RFC 3339 due date, or undefined for no date */
+	due?: string;
+	completed: boolean;
+}
+
+/**
+ * Rewrites an already-synced task line so it reflects `target` (used when pulling changes
+ * from Google Tasks). Edits are surgical where possible:
+ * - completion only flips the checkbox,
+ * - a due-date change replaces/removes/inserts just the `#YYYY-MM-DD` tag,
+ * - a title or category change rebuilds the body as `#task #CATEGORY #date title %%gtask:ID%%`.
+ * Returns `null` if the line isn't a synced task line.
+ */
+export function rewriteSyncedTaskLine(
+	line: string,
+	target: TaskLineTarget,
+	defaultCategory: string = DEFAULT_CATEGORY
+): string | null {
+	const parsed = parseSyncedTaskLine(line, 0, defaultCategory);
+	const match = line.match(ANY_TASK_REGEX);
+	if (!parsed || !match) {
+		return null;
+	}
+
+	const prefix =
+		Boolean(parsed.completed) === target.completed
+			? match[1]
+			: match[1].replace(/\[[ xX]\]/, target.completed ? "[x]" : "[ ]");
+	const targetDate = target.due ? target.due.slice(0, 10) : undefined;
+
+	if (target.title !== parsed.title || target.category !== parsed.category) {
+		const parts = ["#task", `#${target.category}`];
+		if (targetDate) {
+			parts.push(`#${targetDate}`);
+		}
+		parts.push(target.title, formatSyncFootprint(parsed.existingTaskId!));
+		return prefix + parts.join(" ");
+	}
+
+	let content = match[3];
+	if (targetDate !== parsed.rawDate) {
+		content = replaceDateTag(content, parsed.rawDate, targetDate);
+	}
+	return prefix + content;
+}
+
+function escapeRegExp(text: string): string {
+	return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function replaceDateTag(content: string, oldDate?: string, newDate?: string): string {
+	if (oldDate) {
+		const tagRegex = new RegExp(`(^|\\s)#${escapeRegExp(oldDate)}(?=\\s|$)`);
+		const replaced = content.replace(tagRegex, newDate ? `$1#${newDate}` : "");
+		return replaced.replace(/^\s+/, "").replace(/ {2,}/g, " ");
+	}
+	if (!newDate) {
+		return content;
+	}
+	// Insert after the leading tags, matching the `#task #CATEGORY #date text` style
+	const leadingTags = content.match(/^(?:#\S+\s+)*/)?.[0] ?? "";
+	return `${leadingTags}#${newDate} ${content.slice(leadingTags.length)}`;
+}

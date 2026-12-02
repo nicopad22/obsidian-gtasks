@@ -23,20 +23,27 @@ import {
 	ParsedTask,
 	parseSyncedTaskLine,
 	parseTaskLine,
+	rewriteSyncedTaskLine,
 } from "./parser";
-import { GoogleTasksApiClient, GoogleTasksNotFoundError } from "./tasksApi";
+import { GoogleTask, GoogleTasksApiClient, GoogleTasksNotFoundError } from "./tasksApi";
 
 export interface SyncedTaskSnapshot {
 	title: string;
 	category: string;
 	due?: string;
 	completed: boolean;
+	/** Vault path of the note holding the task line (hint for pulling; may be stale after moves) */
+	path?: string;
 }
 
 export interface GTasksPluginSettings extends OAuthTokenState {
 	defaultCategory: string;
 	autoSync: boolean;
 	autoSyncDebounceMs: number;
+	/** How often to pull changes from Google Tasks into notes (0 disables) */
+	pullIntervalMinutes: number;
+	/** `updatedMin` cursor for the next pull (RFC 3339); empty means "pull everything" */
+	lastPullUpdatedMin: string;
 	/** Last Markdown state reconciled with Google Tasks, keyed by Google Task ID */
 	syncedTasks: Record<string, SyncedTaskSnapshot>;
 }
@@ -50,6 +57,8 @@ export const DEFAULT_SETTINGS: GTasksPluginSettings = {
 	defaultCategory: DEFAULT_CATEGORY,
 	autoSync: true,
 	autoSyncDebounceMs: 2000,
+	pullIntervalMinutes: 5,
+	lastPullUpdatedMin: "",
 	syncedTasks: {},
 };
 
@@ -60,6 +69,12 @@ type SyncedTaskChange = "none" | "completion-only" | "content";
 type PushResult = { newTaskId: string; pushed: boolean } | null;
 
 type EditorSyncOptions = { notifyUser: boolean; skipActiveCursorLine: boolean };
+
+/** A Google-side change to a synced task, waiting to be written into its note */
+type RemoteChange = { taskId: string; remote: SyncedTaskSnapshot; updated: number };
+
+/** Re-fetch this far back on each pull, to tolerate clock skew between this machine and Google */
+const PULL_OVERLAP_MS = 2 * 60 * 1000;
 
 export default class ObsidianGTasksPlugin extends Plugin {
 	public settings: GTasksPluginSettings = { ...DEFAULT_SETTINGS };
@@ -74,6 +89,11 @@ export default class ObsidianGTasksPlugin extends Plugin {
 	private editorDebouncers = new Map<string, Debouncer<[Editor, TFile | null], void>>();
 	/** Per-file debounce timers for vault modifications */
 	private vaultModifyTimers = new Map<string, ReturnType<typeof setTimeout>>();
+	/** Guards against overlapping pulls */
+	private isPulling = false;
+	/** Whether synced lines without a snapshot (created by older builds) were reconciled this session */
+	private legacyReconcileDone = false;
+	private pullIntervalId: number | null = null;
 
 	public async onload(): Promise<void> {
 		await this.loadSettings();
@@ -97,6 +117,14 @@ export default class ObsidianGTasksPlugin extends Plugin {
 					notifyUser: true,
 					skipActiveCursorLine: false,
 				});
+			},
+		});
+
+		this.addCommand({
+			id: "pull-from-google-tasks",
+			name: "Pull changes from Google Tasks",
+			callback: async () => {
+				await this.pullFromGoogle(true);
 			},
 		});
 
@@ -132,7 +160,28 @@ export default class ObsidianGTasksPlugin extends Plugin {
 			})
 		);
 
+		// Keep snapshot path hints valid when notes are renamed or moved
+		this.registerEvent(
+			this.app.vault.on("rename", (abstractFile, oldPath) => {
+				let changed = false;
+				for (const snapshot of Object.values(this.settings.syncedTasks)) {
+					if (snapshot.path === oldPath) {
+						snapshot.path = abstractFile.path;
+						changed = true;
+					}
+				}
+				if (changed) {
+					void this.saveSettings();
+				}
+			})
+		);
+
 		this.addSettingTab(new GTasksSettingTab(this.app, this));
+
+		this.configurePullInterval();
+		this.app.workspace.onLayoutReady(() => {
+			void this.pullFromGoogle(false);
+		});
 	}
 
 	public onunload(): void {
@@ -153,6 +202,20 @@ export default class ObsidianGTasksPlugin extends Plugin {
 			debouncer.cancel();
 		}
 		this.editorDebouncers.clear();
+	}
+
+	/** (Re)starts the periodic pull timer from the current settings. */
+	public configurePullInterval(): void {
+		if (this.pullIntervalId !== null) {
+			window.clearInterval(this.pullIntervalId);
+			this.pullIntervalId = null;
+		}
+		const minutes = this.settings.pullIntervalMinutes;
+		if (minutes > 0) {
+			this.pullIntervalId = this.registerInterval(
+				window.setInterval(() => void this.pullFromGoogle(false), minutes * 60 * 1000)
+			);
+		}
 	}
 
 	public async loadSettings(): Promise<void> {
@@ -311,7 +374,7 @@ export default class ObsidianGTasksPlugin extends Plugin {
 			try {
 				const createdTask = await this.tasksApi.syncParsedTask(task);
 				if (this.appendFootprintInEditor(editor, task, createdTask.id)) {
-					this.settings.syncedTasks[createdTask.id] = this.snapshotOf(task);
+					this.settings.syncedTasks[createdTask.id] = this.snapshotOf(task, file?.path);
 					settingsDirty = true;
 					syncedCount++;
 				}
@@ -324,7 +387,7 @@ export default class ObsidianGTasksPlugin extends Plugin {
 
 		// 2. Push edits of already-synced tasks (checked off, title/date/category changed)
 		for (const task of toUpdate) {
-			const result = await this.pushSyncedTaskUpdate(task);
+			const result = await this.pushSyncedTaskUpdate(task, file?.path);
 			if (!result) {
 				continue;
 			}
@@ -358,12 +421,13 @@ export default class ObsidianGTasksPlugin extends Plugin {
 		return syncedCount;
 	}
 
-	private snapshotOf(task: ParsedTask): SyncedTaskSnapshot {
+	private snapshotOf(task: ParsedTask, path?: string): SyncedTaskSnapshot {
 		return {
 			title: task.title,
 			category: task.category,
 			due: task.due,
 			completed: Boolean(task.completed),
+			...(path ? { path } : {}),
 		};
 	}
 
@@ -387,10 +451,14 @@ export default class ObsidianGTasksPlugin extends Plugin {
 	 * Pushes a synced line's current state to Google Tasks and records the new snapshot
 	 * (in memory; the caller saves settings).
 	 */
-	private async pushSyncedTaskUpdate(task: ParsedTask): Promise<PushResult> {
+	private async pushSyncedTaskUpdate(
+		task: ParsedTask,
+		path?: string,
+		options: { quiet?: boolean } = {}
+	): Promise<PushResult> {
 		const taskId = task.existingTaskId!;
 		const prev = this.settings.syncedTasks[taskId];
-		const local = this.snapshotOf(task);
+		const local = this.snapshotOf(task, path ?? prev?.path);
 
 		try {
 			let desired = task;
@@ -426,15 +494,19 @@ export default class ObsidianGTasksPlugin extends Plugin {
 			if (err instanceof GoogleTasksNotFoundError) {
 				// Deleted (or moved by hand) in Google Tasks. Record the state so we stop retrying every scan.
 				console.warn("[obsidian-gtasks] Task not found in Google Tasks:", task.title, err);
-				new Notice(
-					`Google Tasks: "${task.title}" was not found in list "${prev?.category ?? task.category}". Its edits won't sync.`
-				);
+				if (!options.quiet) {
+					new Notice(
+						`Google Tasks: "${task.title}" was not found in list "${prev?.category ?? task.category}". Its edits won't sync.`
+					);
+				}
 				this.settings.syncedTasks[taskId] = local;
 				return { newTaskId: taskId, pushed: false };
 			}
 			const message = err instanceof Error ? err.message : String(err);
 			console.error("[obsidian-gtasks] Failed to update task:", task.title, err);
-			new Notice(`Google Tasks update error: ${message}`);
+			if (!options.quiet) {
+				new Notice(`Google Tasks update error: ${message}`);
+			}
 			return null;
 		}
 	}
@@ -575,6 +647,318 @@ export default class ObsidianGTasksPlugin extends Plugin {
 		return null;
 	}
 
+	/**
+	 * Pulls changes made in Google Tasks (completion, title, due date, list) into the notes.
+	 *
+	 * Per field, a Google-side change is applied only if the note hasn't also changed that field
+	 * since the last sync; otherwise the note wins and is pushed back. The snapshot is set to the
+	 * Google state, so any remaining local differences are picked up by the normal push.
+	 */
+	public async pullFromGoogle(notifyUser: boolean): Promise<number> {
+		if (this.isPulling) {
+			return 0;
+		}
+		if (!this.authManager.isAuthenticated()) {
+			if (notifyUser) {
+				new Notice("Please authenticate with Google Tasks in plugin settings first.");
+			}
+			return 0;
+		}
+
+		this.isPulling = true;
+		try {
+			if (!this.legacyReconcileDone && this.canAutoSync()) {
+				await this.reconcileLegacySyncedTasks();
+				this.legacyReconcileDone = true;
+			}
+
+			const startedAt = Date.now();
+			const updatedMin = this.settings.lastPullUpdatedMin || undefined;
+			const changes = await this.fetchRemoteChanges(updatedMin);
+
+			let applied = 0;
+			const deferredUpdates: number[] = [];
+
+			if (changes.length > 0) {
+				const locations = await this.locateSyncedTaskFiles(changes.map((c) => c.taskId));
+				const byFile = new Map<TFile, RemoteChange[]>();
+				for (const change of changes) {
+					const file = locations.get(change.taskId);
+					if (!file) {
+						continue; // the task line no longer exists in the vault
+					}
+					const list = byFile.get(file) ?? [];
+					list.push(change);
+					byFile.set(file, list);
+				}
+
+				for (const [file, fileChanges] of byFile) {
+					const result = await this.runSerialized(file.path, () =>
+						this.applyRemoteChangesToFile(file, fileChanges)
+					);
+					applied += result.applied;
+					deferredUpdates.push(...result.deferred);
+				}
+			}
+
+			// Changes we couldn't apply yet (line being edited) are re-fetched next time
+			const nextCursor =
+				deferredUpdates.length > 0
+					? Math.min(...deferredUpdates) - 1000
+					: startedAt - PULL_OVERLAP_MS;
+			this.settings.lastPullUpdatedMin = new Date(nextCursor).toISOString();
+			await this.saveSettings();
+
+			if (notifyUser) {
+				new Notice(
+					applied > 0
+						? `Pulled ${applied} change${applied === 1 ? "" : "s"} from Google Tasks.`
+						: "Notes are already up to date with Google Tasks."
+				);
+			}
+			return applied;
+		} catch (err) {
+			console.error("[obsidian-gtasks] Pull from Google Tasks failed:", err);
+			if (notifyUser) {
+				const message = err instanceof Error ? err.message : String(err);
+				new Notice(`Google Tasks pull error: ${message}`);
+			}
+			return 0;
+		} finally {
+			this.isPulling = false;
+		}
+	}
+
+	/**
+	 * Gives a snapshot to every `%%gtask:<ID>%%` line that lacks one (created by builds that didn't
+	 * record snapshots), so pulls can track them. Only touches already-synced lines.
+	 */
+	private async reconcileLegacySyncedTasks(): Promise<void> {
+		const defaultCategory = this.getDefaultCategory();
+		let dirty = false;
+
+		for (const file of this.app.vault.getMarkdownFiles()) {
+			const content = await this.app.vault.cachedRead(file);
+			if (!content.includes("%%gtask:")) {
+				continue;
+			}
+			await this.runSerialized(file.path, async () => {
+				const view = this.findSourceEditorForFile(file);
+				const lines = (view ? view.editor.getValue() : content).split(/\r?\n/);
+				for (let i = 0; i < lines.length; i++) {
+					const synced = parseSyncedTaskLine(lines[i], i, defaultCategory);
+					if (!synced?.existingTaskId || this.settings.syncedTasks[synced.existingTaskId]) {
+						continue;
+					}
+					if (await this.pushSyncedTaskUpdate(synced, file.path, { quiet: true })) {
+						dirty = true;
+					}
+				}
+			});
+		}
+
+		if (dirty) {
+			await this.saveSettings();
+		}
+	}
+
+	/** Synced tasks whose Google state differs from the last reconciled snapshot. */
+	private async fetchRemoteChanges(updatedMin?: string): Promise<RemoteChange[]> {
+		const changes: RemoteChange[] = [];
+		const lists = await this.tasksApi.fetchAllTaskLists();
+
+		for (const list of lists) {
+			const tasks = await this.tasksApi.listTasks(list.id, updatedMin);
+			for (const task of tasks) {
+				const snapshot = this.settings.syncedTasks[task.id];
+				if (!snapshot || task.deleted) {
+					continue;
+				}
+				const remote = this.remoteSnapshotOf(task, list.title, snapshot);
+				if (
+					remote.title === snapshot.title &&
+					remote.category === snapshot.category &&
+					(remote.due ?? undefined) === (snapshot.due ?? undefined) &&
+					remote.completed === Boolean(snapshot.completed)
+				) {
+					continue;
+				}
+				const updated = task.updated ? Date.parse(task.updated) : Date.now();
+				changes.push({ taskId: task.id, remote, updated: isNaN(updated) ? Date.now() : updated });
+			}
+		}
+
+		return changes;
+	}
+
+	private remoteSnapshotOf(
+		task: GoogleTask,
+		listTitle: string,
+		snapshot: SyncedTaskSnapshot
+	): SyncedTaskSnapshot {
+		const title = task.title?.replace(/\s+/g, " ").trim();
+		const trimmedList = listTitle.trim();
+		// A list title that can't be written as a single #tag can't be mirrored into the note
+		const category =
+			trimmedList.toLowerCase() === snapshot.category.toLowerCase() || /[\s#]/.test(trimmedList)
+				? snapshot.category
+				: trimmedList;
+		return {
+			title: title || snapshot.title,
+			category,
+			due: task.due || undefined,
+			completed: task.status === "completed",
+			path: snapshot.path,
+		};
+	}
+
+	/** Finds which note holds each task's `%%gtask:<ID>%%` line (path hint first, then a vault scan). */
+	private async locateSyncedTaskFiles(taskIds: string[]): Promise<Map<string, TFile>> {
+		const found = new Map<string, TFile>();
+		const remaining = new Set<string>();
+
+		for (const taskId of taskIds) {
+			const hint = this.settings.syncedTasks[taskId]?.path;
+			const file = hint ? this.app.vault.getAbstractFileByPath(hint) : null;
+			if (file instanceof TFile && (await this.fileContains(file, formatSyncFootprint(taskId)))) {
+				found.set(taskId, file);
+			} else {
+				remaining.add(taskId);
+			}
+		}
+
+		if (remaining.size > 0) {
+			for (const file of this.app.vault.getMarkdownFiles()) {
+				const content = await this.app.vault.cachedRead(file);
+				for (const taskId of [...remaining]) {
+					if (content.includes(formatSyncFootprint(taskId))) {
+						found.set(taskId, file);
+						remaining.delete(taskId);
+						this.settings.syncedTasks[taskId].path = file.path;
+					}
+				}
+				if (remaining.size === 0) {
+					break;
+				}
+			}
+		}
+
+		return found;
+	}
+
+	private async fileContains(file: TFile, text: string): Promise<boolean> {
+		const view = this.findSourceEditorForFile(file);
+		const content = view ? view.editor.getValue() : await this.app.vault.cachedRead(file);
+		return content.includes(text);
+	}
+
+	/**
+	 * Merges Google-side changes into a synced line. Updates the snapshot to the Google state
+	 * and returns the new line, or `null` if the line isn't the expected synced task.
+	 */
+	private mergeRemoteIntoLine(line: string, change: RemoteChange, path: string): string | null {
+		const parsed = parseSyncedTaskLine(line, 0, this.getDefaultCategory());
+		const snapshot = this.settings.syncedTasks[change.taskId];
+		if (!parsed || parsed.existingTaskId !== change.taskId || !snapshot) {
+			return null;
+		}
+
+		const remote = change.remote;
+		const pick = <T>(local: T, remoteValue: T, snapValue: T): T =>
+			remoteValue !== snapValue && local === snapValue ? remoteValue : local;
+
+		const merged = {
+			title: pick(parsed.title, remote.title, snapshot.title),
+			category: pick(parsed.category, remote.category, snapshot.category),
+			due: pick(parsed.due ?? undefined, remote.due ?? undefined, snapshot.due ?? undefined),
+			completed: pick(Boolean(parsed.completed), remote.completed, Boolean(snapshot.completed)),
+		};
+
+		this.settings.syncedTasks[change.taskId] = { ...remote, path };
+		return rewriteSyncedTaskLine(line, merged, this.getDefaultCategory()) ?? line;
+	}
+
+	/** Must run inside `runSerialized(file.path, ...)`. */
+	private async applyRemoteChangesToFile(
+		file: TFile,
+		changes: RemoteChange[]
+	): Promise<{ applied: number; deferred: number[] }> {
+		let applied = 0;
+		const deferred: number[] = [];
+		const byMarker = new Map(changes.map((c) => [formatSyncFootprint(c.taskId), c]));
+		const changeForLine = (line: string): RemoteChange | undefined => {
+			const taskId = extractSyncId(line);
+			return taskId ? byMarker.get(formatSyncFootprint(taskId)) : undefined;
+		};
+
+		const view = this.findSourceEditorForFile(file);
+		if (view) {
+			const editor = view.editor;
+			const isActive = this.app.workspace.activeEditor?.editor === editor;
+			const cursorLine = editor.getCursor().line;
+
+			for (let i = 0; i < editor.lineCount(); i++) {
+				const line = editor.getLine(i);
+				const change = changeForLine(line);
+				if (!change) {
+					continue;
+				}
+				if (isActive && i === cursorLine) {
+					deferred.push(change.updated); // don't rewrite the line being typed on
+					continue;
+				}
+				const newLine = this.mergeRemoteIntoLine(line, change, file.path);
+				if (newLine === null || newLine === line) {
+					continue;
+				}
+				this.isApplyingSyncFootprint = true;
+				try {
+					editor.replaceRange(newLine, { line: i, ch: 0 }, { line: i, ch: line.length });
+				} finally {
+					this.isApplyingSyncFootprint = false;
+				}
+				applied++;
+			}
+
+			// Push back any fields where the note's own edits won
+			if (this.canAutoSync()) {
+				await this.syncEditorTasksNow(editor, file, {
+					notifyUser: false,
+					skipActiveCursorLine: isActive,
+				});
+			}
+			return { applied, deferred };
+		}
+
+		this.isApplyingSyncFootprint = true;
+		try {
+			await this.app.vault.process(file, (data) =>
+				data
+					.split(/\r?\n/)
+					.map((line) => {
+						const change = changeForLine(line);
+						if (!change) {
+							return line;
+						}
+						const newLine = this.mergeRemoteIntoLine(line, change, file.path);
+						if (newLine === null || newLine === line) {
+							return line;
+						}
+						applied++;
+						return newLine;
+					})
+					.join("\n")
+			);
+		} finally {
+			this.isApplyingSyncFootprint = false;
+		}
+
+		if (this.canAutoSync()) {
+			await this.syncBackgroundFile(file);
+		}
+		return { applied, deferred };
+	}
+
 	/** Editor of a view showing `file` in editing (source / live preview) mode, if any. */
 	private findSourceEditorForFile(file: TFile): MarkdownView | null {
 		for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
@@ -637,7 +1021,7 @@ export default class ObsidianGTasksPlugin extends Plugin {
 				try {
 					const created = await this.tasksApi.syncParsedTask(unsynced);
 					createdIds.set(unsynced.originalLine, created.id);
-					this.settings.syncedTasks[created.id] = this.snapshotOf(unsynced);
+					this.settings.syncedTasks[created.id] = this.snapshotOf(unsynced, file.path);
 					settingsDirty = true;
 				} catch (err) {
 					console.error("[obsidian-gtasks] Background file sync error:", err);
@@ -658,7 +1042,7 @@ export default class ObsidianGTasksPlugin extends Plugin {
 				continue;
 			}
 
-			const result = await this.pushSyncedTaskUpdate(synced);
+			const result = await this.pushSyncedTaskUpdate(synced, file.path);
 			if (!result) {
 				continue;
 			}
@@ -821,6 +1205,25 @@ class GTasksSettingTab extends PluginSettingTab {
 							this.plugin.settings.autoSyncDebounceMs = parsed;
 							await this.plugin.saveSettings();
 							this.plugin.configureDebouncedSync();
+						}
+					})
+			);
+
+		new Setting(containerEl)
+			.setName("Pull from Google Tasks every (minutes)")
+			.setDesc(
+				"Periodically bring changes made in Google Tasks (checked off, renamed, new due date) into your notes. 0 disables it; the 'Pull changes from Google Tasks' command still works."
+			)
+			.addText((text) =>
+				text
+					.setPlaceholder("5")
+					.setValue(String(this.plugin.settings.pullIntervalMinutes))
+					.onChange(async (value) => {
+						const parsed = parseFloat(value);
+						if (!isNaN(parsed) && (parsed === 0 || parsed >= 1)) {
+							this.plugin.settings.pullIntervalMinutes = parsed;
+							await this.plugin.saveSettings();
+							this.plugin.configurePullInterval();
 						}
 					})
 			);

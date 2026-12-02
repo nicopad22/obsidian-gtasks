@@ -33,6 +33,8 @@ export interface GoogleTask {
 	status: "needsAction" | "completed";
 	due?: string;
 	completed?: string;
+	deleted?: boolean;
+	hidden?: boolean;
 }
 
 export interface CreateTaskInput {
@@ -216,6 +218,43 @@ export class GoogleTasksApiClient {
 			});
 
 			const data = response.json as GoogleTaskListsResponse;
+			if (Array.isArray(data.items)) {
+				results.push(...data.items);
+			}
+			pageToken = data.nextPageToken;
+		} while (pageToken);
+
+		return results;
+	}
+
+	/**
+	 * Lists all tasks of a TaskList (including completed and hidden ones), handling pagination.
+	 * With `updatedMin` (RFC 3339), only tasks modified since then are returned.
+	 */
+	public async listTasks(taskListId: string, updatedMin?: string): Promise<GoogleTask[]> {
+		const results: GoogleTask[] = [];
+		let pageToken: string | undefined;
+
+		do {
+			const params = new URLSearchParams({
+				maxResults: "100",
+				showCompleted: "true",
+				showHidden: "true",
+				showDeleted: "false",
+			});
+			if (updatedMin) {
+				params.set("updatedMin", updatedMin);
+			}
+			if (pageToken) {
+				params.set("pageToken", pageToken);
+			}
+
+			const response = await this.authorizedRequest({
+				url: `${GOOGLE_TASKS_API_BASE}/lists/${encodeURIComponent(taskListId)}/tasks?${params.toString()}`,
+				method: "GET",
+			});
+
+			const data = response.json as { items?: GoogleTask[]; nextPageToken?: string };
 			if (Array.isArray(data.items)) {
 				results.push(...data.items);
 			}
